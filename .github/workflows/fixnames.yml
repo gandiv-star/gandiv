@@ -1,0 +1,31 @@
+name: Fix file names
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rename "core (16).js" to "core.js"
+        run: |
+          shopt -s nullglob
+          changed=0
+          for f in *\ \(*\).*; do
+            n=$(echo "$f" | sed -E 's/ \([0-9]+\)(\.[A-Za-z0-9]+)$/\1/')
+            if [ "$n" != "$f" ]; then
+              git rm -q --cached --ignore-unmatch "$n"
+              mv -f "$f" "$n"
+              changed=1
+            fi
+          done
+          if [ "$changed" = "1" ]; then
+            git config user.name "gandiv-bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "Fix file names"
+            git push
+          fi
