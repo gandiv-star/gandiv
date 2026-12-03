@@ -1,0 +1,189 @@
+// =============================================================
+//  ફોન નોટિફિકેશન (મફત): એપ → આ web app → Firebase Cloud Messaging
+//  આ ફાઇલ Code.gs ની સાથે અલગ ફાઇલ (Push.gs) તરીકે મૂકવી.
+//  પહેલી વાર: ઉપર "setupPush" પસંદ કરીને ▶ Run.
+//  પછી Deploy → New deployment → Web app → Execute as: Me, Who has access: Anyone
+// =============================================================
+const API_KEY = "AIzaSyAJfS23XNLbNLaKPvsdoY79Ce0APtC6Oyk";   // ખરી એપ (જાહેર key)
+
+// સવારે 7 (જન્મદિવસ, ફી યાદ) અને સાંજે 6 (આવતીકાલની ટેસ્ટ) — આપમેળે
+function setupPush() {
+  ScriptApp.getProjectTriggers().filter(t => ["morningJob", "eveningJob"].indexOf(t.getHandlerFunction()) >= 0).forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger("morningJob").timeBased().atHour(7).everyDays(1).inTimezone("Asia/Kolkata").create();
+  ScriptApp.newTrigger("eveningJob").timeBased().atHour(18).everyDays(1).inTimezone("Asia/Kolkata").create();
+  Logger.log("✓ નોટિફિકેશનની ગોઠવણ પૂરી. હવે Deploy → New deployment કરો.");
+}
+function doPost(e) {
+  try {
+    const q = JSON.parse(e.postData.contents);
+    if (q.action === "enquiry") return out_(enquiry_(q));
+    const uid = verifyUser_(q.idToken);
+    const am = getDoc_("authmap/" + uid);
+    if (!am || am.active !== true) throw new Error("લોગિન બંધ છે");
+    const role = am.role, br = String(q.branchId || "");
+    if (role !== "master" && (am.branchIds || []).indexOf(br) < 0) throw new Error("શાખા નથી");
+    const msgs0 = q.messages || [];
+    const deOk = role === "dataEntry" && msgs0.every(m => /^refj_/.test(String(m.tag || "")) && m.to && m.to.sids);   // ડેટા એન્ટ્રી: ફક્ત "મિત્રએ પ્રવેશ લીધો"
+    const famOk = ["student", "parent"].indexOf(role) >= 0 && msgs0.every(m => /^help_/.test(String(m.tag || "")) && m.to && m.to.admin);   // વાલી/વિદ્યાર્થી: ફક્ત "મદદ" સંચાલકને
+    if ((["student", "parent"].indexOf(role) >= 0 && !famOk) || (role === "dataEntry" && !deOk)) throw new Error("પરવાનગી નથી");
+    const msgs = (q.messages || []).slice(0, 400);
+    if (msgs.some(m => m.to && (m.to.all || m.to.batches)) && ["master", "branchAdmin"].indexOf(role) < 0) {
+      const u = getDoc_("users/" + am.loginId); if (u && u.noNotice) throw new Error("નોટિસ મોકલવાનું બંધ છે");
+    }
+    const sent = pushTo_(br, String(q.year || ""), msgs);
+    return out_({ ok: true, sent: sent });
+  } catch (err) { return out_({ ok: false, err: String(err && err.message || err) }); }
+}
+// ---------- જાહેર પૂછપરછ ફોર્મ (enquiry.html) → CRM ----------
+function enquiry_(q) {
+  if (q.hp) return { ok: true };                                   // બોટ
+  const cl = v => String(v || "").replace(/[<>]/g, "").trim();
+  const n = cl(q.n).slice(0, 60), m = String(q.m || "").replace(/\D/g, "").slice(-10), std = cl(q.std).slice(0, 20);
+  if (n.length < 2 || !/^[6-9]\d{9}$/.test(m) || !std) throw new Error("માહિતી અધૂરી");
+  const C = CacheService.getScriptCache();                          // એક નંબરથી 10 મિનિટમાં એક જ વાર
+  if (C.get("enq_" + m)) return { ok: true, dup: true };
+  C.put("enq_" + m, "1", 600);
+  const year = curYear_();
+  let br = cl(q.b);
+  const b = br && /^[A-Za-z0-9_-]{2,40}$/.test(br) ? getDoc_("branches/" + br) : null;
+  if (!b || b.active === false) { const all = listDocs_("branches").filter(d => (obj_(d.fields).active !== false)); if (!all.length) throw new Error("શાખા નથી"); br = all[0].id; }
+  const path = "crm/" + br + "_" + year, cur = (getDoc_(path) || {}).list || {};
+  // એ જ નંબર અને નામ પહેલેથી હોય તો નવી ન બનાવો, ફરી કૉલ આજે
+  const today = ymd_(new Date());
+  const same = Object.keys(cur).filter(k => cur[k] && String(cur[k].m).slice(-10) === m && String(cur[k].n).trim() === n)[0];
+  const SRC = ["friend", "insta", "pamph", "old", "form", "ref", "qr"];
+  let ref = null, rid = cl(q.r);
+  if (rid && /^[A-Za-z0-9_-]{2,30}$/.test(rid)) { const ro = (getDoc_("rosters/" + br + "_" + year) || {}).list || {}; if (ro[rid]) ref = { sid: rid, n: String(ro[rid].n || rid) }; }
+  const id = same || ("w" + Date.now().toString(36)), now = Date.now();
+  const lead = same ? Object.assign({}, cur[same], { nx: today, up: now }) : { n: n, m: m, std: std, sch: cl(q.sch).slice(0, 60), vil: cl(q.vil).slice(0, 40),
+    src: ref ? "ref" : (SRC.indexOf(q.src) >= 0 ? q.src : "form"), ref: ref, st: "new", nx: today, by: "form", bn: "ઓનલાઇન ફોર્મ", at: now, up: now, log: [], via: "form", note: "" };
+  api_("patch", DB + "/" + path + "?updateMask.fieldPaths=branchId&updateMask.fieldPaths=yearId&updateMask.fieldPaths=" + encodeURIComponent("list.`" + id + "`"),
+    { fields: { branchId: fs_(br), yearId: fs_(year), list: { mapValue: { fields: { [id]: fs_(lead) } } } } });
+  if (ref && !same) {                                              // રેફરલ બોર્ડમાં +1 પૂછપરછ
+    const bd = getDoc_("refBoard/" + br + "_" + year) || {}, me = (bd.list || {})[ref.sid] || { n: ref.n, q: 0, j: 0, rw: 0 };
+    me.q = (Number(me.q) || 0) + 1; me.n = ref.n;
+    api_("patch", DB + "/refBoard/" + br + "_" + year + "?updateMask.fieldPaths=branchId&updateMask.fieldPaths=yearId&updateMask.fieldPaths=" + encodeURIComponent("list.`" + ref.sid + "`"),
+      { fields: { branchId: fs_(br), yearId: fs_(year), list: { mapValue: { fields: { [ref.sid]: fs_(me) } } } } });
+  }
+  if (!same) try { pushTo_(br, year, [{ to: { crm: true }, tag: "enq_" + id, link: "#/lead/" + id, title: "📞 નવી પૂછપરછ",
+    body: n + " (ધોરણ " + std + ") ની પ્રવેશ માટે પૂછપરછ આવી છે" + (ref ? ", " + first_(ref.n) + " ના આમંત્રણથી" : "") + ". આજે ફોન કરી લેજો." }]); } catch (e) {}
+  return { ok: true };
+}
+function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+function verifyUser_(idToken) {
+  const r = UrlFetchApp.fetch("https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=" + API_KEY,
+    { method: "post", contentType: "application/json", payload: JSON.stringify({ idToken: idToken }), muteHttpExceptions: true });
+  const j = JSON.parse(r.getContentText() || "{}");
+  if (r.getResponseCode() !== 200 || !j.users || !j.users[0]) throw new Error("લોગિન ચકાસાયો નહીં");
+  return j.users[0].localId;
+}
+function getDoc_(path) {
+  try { const d = api_("get", DB + "/" + path); return d && d.fields ? obj_(d.fields) : null; }
+  catch (e) { if (String(e).indexOf("404") >= 0) return null; throw e; }
+}
+// messages = [{ to: {all|batches|sids|staff|crm|admin|lids}, title, body, link, tag }]
+function pushTo_(br, year, msgs) {
+  if (!msgs.length) return 0;
+  const reg = getDoc_("pushReg/" + br) || {}, users = reg.u || {};
+  const roster = msgs.some(m => m.to && m.to.batches) ? ((getDoc_("rosters/" + br + "_" + year) || {}).list || {}) : {};
+  const fam = r => r === "student" || r === "parent";
+  const bad = [];
+  let sent = 0;
+  msgs.forEach(m => {
+    const to = m.to || {}; let ids = null;
+    if (to.batches) { ids = {}; Object.keys(roster).forEach(sid => { if (roster[sid] && to.batches.indexOf(roster[sid].b) >= 0 && roster[sid].x !== "cancelled") ids[sid] = 1; }); }
+    if (to.sids) { ids = {}; to.sids.forEach(sid => ids[sid] = 1); }
+    const toks = [];
+    Object.keys(users).forEach(lid => {
+      const u = users[lid] || {};
+      const ok = to.admin ? ["master", "branchAdmin"].indexOf(u.r) >= 0 : to.lids ? to.lids.indexOf(lid) >= 0 : to.crm ? !fam(u.r) && u.r !== "teacher" : to.staff ? !fam(u.r) : to.all ? fam(u.r) : fam(u.r) && (u.s || []).some(sid => ids && ids[sid]);
+      if (ok) Object.keys(u.t || {}).forEach(t => toks.push([lid, t]));
+    });
+    sent += fcm_(toks, m, bad);
+  });
+  if (bad.length) cleanTokens_(br, users, bad);
+  return sent;
+}
+function fcm_(toks, m, bad) {
+  const url = "https://fcm.googleapis.com/v1/projects/" + PROJECT_ID + "/messages:send", auth = "Bearer " + ScriptApp.getOAuthToken();
+  let ok = 0;
+  for (let i = 0; i < toks.length; i += 100) {
+    const part = toks.slice(i, i + 100);
+    const res = UrlFetchApp.fetchAll(part.map(x => ({ url: url, method: "post", contentType: "application/json", muteHttpExceptions: true,
+      headers: { Authorization: auth, "X-Goog-User-Project": PROJECT_ID },
+      payload: JSON.stringify({ message: { token: x[1], data: { title: String(m.title || ""), body: String(m.body || ""), link: String(m.link || ""), tag: String(m.tag || "") },
+        webpush: { headers: { Urgency: "high", TTL: "86400" } } } }) })));
+    res.forEach((r, j) => { const c = r.getResponseCode(); if (c === 200) ok++; else if (c === 404 || (c === 400 && /UNREGISTERED|INVALID_ARGUMENT/.test(r.getContentText()))) bad.push(part[j]); });
+  }
+  return ok;
+}
+// બંધ થયેલાં સરનામાં કાઢો
+function cleanTokens_(br, users, bad) {
+  const by = {}; bad.forEach(x => (by[x[0]] = by[x[0]] || []).push(x[1]));
+  Object.keys(by).forEach(lid => {
+    const t = Object.assign({}, (users[lid] || {}).t || {}); by[lid].forEach(k => delete t[k]);
+    try { api_("patch", DB + "/pushReg/" + br + "?updateMask.fieldPaths=" + encodeURIComponent("u.`" + lid + "`.t"), { fields: { u: { mapValue: { fields: { [lid]: { mapValue: { fields: { t: fs_(t) } } } } } } } }); } catch (e) {}
+  });
+}
+
+// ---------- સવારે 7: જન્મદિવસ + ફી યાદ (3 દિવસ પહેલાં) ----------
+function morningJob() {
+  const year = curYear_();
+  const today = ymd_(new Date()), in3 = ymd_(new Date(Date.now() + 3 * 864e5)), md = today.slice(5);
+  listDocs_("pushReg").forEach(d => {
+    const br = d.id, ro = (getDoc_("rosters/" + br + "_" + year) || {}).list || {}, sc = getDoc_("feeSched/" + br + "_" + year) || {};
+    const msgs = [];
+    Object.keys(ro).forEach(sid => {
+      const s = ro[sid]; if (!s || s.x === "cancelled") return;
+      const nm = first_(s.n);
+      if (s.d && String(s.d).slice(5) === md)
+        msgs.push({ to: { sids: [sid] }, tag: "bday_" + sid, link: "#/home", title: "🎂 જન્મદિવસની શુભેચ્છા",
+          body: nm + " ને જન્મદિવસની હાર્દિક શુભેચ્છા! ઉજ્જવળ ભવિષ્ય માટે શુભકામનાઓ. – ગાંડિવ એકેડેમી પરિવાર" });
+      const pay = Number(s.p) || 0, paid = Number(s.pd) || 0, list = (s.pl === "છ-માસિક" ? sc.half : sc.annual) || [];
+      list.forEach(x => {
+        if (x && x.d === in3) { const need = Math.round(pay * Math.min(100, Number(x.p) || 0) / 100);
+          if (need > paid) msgs.push({ to: { sids: [sid] }, tag: "fee_due_" + sid, link: "#/myfees", title: "💰 ફી યાદ",
+            body: nm + " ની ₹" + (need - paid).toLocaleString("en-IN") + " ફી " + dmy_(in3) + " સુધીમાં ભરવાની છે. સમયસર ભરવા વિનંતી 🙏" }); }
+      });
+    });
+    pushTo_(br, year, msgs);
+  });
+}
+// ---------- સાંજે 6: આવતીકાલની ટેસ્ટ ----------
+function eveningJob() {
+  const year = curYear_();
+  const tm = ymd_(new Date(Date.now() + 864e5));
+  const byBr = {};
+  listDocs_("testIdx").forEach(d => {
+    const x = obj_(d.fields); if (x.yearId !== year) return;
+    Object.keys(x.list || {}).forEach(tid => { const t = x.list[tid];
+      if (t && t.date === tm && !t.n) (byBr[x.branchId] = byBr[x.branchId] || []).push({ to: { batches: [x.batchId] }, tag: "test_" + tid, link: "#/home",
+        title: "📝 આવતીકાલે ટેસ્ટ", body: "આવતીકાલે (" + dmy_(tm).slice(0, 5) + ") " + t.sub + " ની ટેસ્ટ છે" + (t.name && t.name !== "ટેસ્ટ" ? ": " + t.name : "") + ". તૈયારી કરી લેજો. 📚" }); });
+  });
+  // આવતીકાલના ડેમો ક્લાસ → CRM વાળા સ્ટાફને
+  let demos = []; try { demos = listDocs_("demos"); } catch (e) {}
+  demos.forEach(d => {
+    const x = obj_(d.fields); if (x.yearId !== year || !x.branchId) return;
+    const ns = Object.keys(x.list || {}).map(k => x.list[k]).filter(y => y && y.d === tm).map(y => first_(y.n));
+    if (ns.length) (byBr[x.branchId] = byBr[x.branchId] || []).push({ to: { crm: true }, tag: "demo_" + tm, link: "#/crm", title: "🎓 આવતીકાલે ડેમો ક્લાસ",
+      body: "આવતીકાલે " + ns.length + " ડેમો ક્લાસ છે: " + ns.slice(0, 4).join(", ") + (ns.length > 4 ? " વગેરે" : "") + ". વાલીને WhatsApp પર યાદ મોકલી દેજો." });
+  });
+  Object.keys(byBr).forEach(br => pushTo_(br, year, byBr[br]));
+}
+// ચાલુ શૈક્ષણિક વર્ષ (જૂન થી મે): ગોઠવણમાં ન હોય તો તારીખ પરથી
+function curYear_() {
+  const y = (getDoc_("meta/settings") || {}).currentYear; if (y) return y;
+  const d = new Date(), a = d.getMonth() >= 5 ? d.getFullYear() : d.getFullYear() - 1;
+  return a + "-" + String(a + 1).slice(2);
+}
+function first_(n) { const p = String(n || "").trim().split(/\s+/); return p.length > 1 ? p[1] : p[0]; }
+function dmy_(s) { return String(s).split("-").reverse().join("/"); }
+
+// ---------- ચકાસણી: ▷ Run કરીને Execution log જુઓ ----------
+function testEnquiry() {
+  try { Logger.log("જવાબ: " + JSON.stringify(enquiry_({ n: "ટેસ્ટ પૂછપરછ", m: "9" + String(Date.now()).slice(-9), std: "10" }))); }
+  catch (e) { Logger.log("ભૂલ: " + e.message); }
+  Logger.log("વર્ષ: " + curYear_());
+  Logger.log("શાખાઓ: " + listDocs_("branches").map(d => d.id).join(", "));
+  Logger.log("CRM: " + listDocs_("crm").map(d => d.id + " (" + Object.keys(obj_(d.fields).list || {}).length + ")").join(", "));
+}

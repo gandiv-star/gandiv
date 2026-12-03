@@ -1,0 +1,177 @@
+// =============================================================
+//  ગાંડિવ એકેડેમી — રોજનો આપમેળે બેકઅપ (Google Drive)
+//  આ સ્ક્રિપ્ટ ગાંડિવ એકેડેમીના Gmail માં જ ચલાવવી.
+//  પહેલી વાર: ઉપર "setup" પસંદ કરીને ▶ Run દબાવો. બસ.
+// =============================================================
+
+const PROJECT_ID = "gandiv-academy-6d5b6";   // ખરી એપ
+const ROOT_NAME  = "ગાંડિવ એપ બેકઅપ";      // Drive નું મુખ્ય ફોલ્ડર
+const KEEP_DAYS  = 30;                     // રોજના બેકઅપ કેટલા દિવસ રાખવા
+const RUN_HOUR   = 2;                      // રોજ રાત્રે કેટલા વાગ્યે (2 = રાત્રે 2)
+const MONTHLY_ONLY = ["auditLogs"];        // મોટી યાદી: ફક્ત મહિનાની 1 તારીખે
+
+// ---------------- ગોઠવણ (એક જ વાર) ----------------
+function setup() {
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === "dailyBackup").forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger("dailyBackup").timeBased().atHour(RUN_HOUR).everyDays(1).inTimezone("Asia/Kolkata").create();
+  dailyBackup(true);
+  Logger.log("✓ ગોઠવણ પૂરી. હવે રોજ રાત્રે " + RUN_HOUR + " વાગ્યે આપમેળે બેકઅપ થશે.");
+}
+
+// ---------------- રોજનો બેકઅપ ----------------
+function dailyBackup(full) {
+  const t0 = Date.now(), today = ymd_(new Date()), monthly = today.slice(8) === "01" || full === true;
+  let reads = 0;
+  try {
+    const root = folder_(DriveApp.getRootFolder(), ROOT_NAME);
+    const dayF = folder_(root, "રોજના"), monF = folder_(root, "માસિક");
+    // 1) બધો ડેટા વાંચો
+    const cols = listCollections_().filter(c => monthly || MONTHLY_ONLY.indexOf(c) < 0);
+    const data = {}, counts = {};
+    cols.forEach(c => { data[c] = listDocs_(c); counts[c] = data[c].length; reads += data[c].length + 1; });
+    // 2) Drive માં ફાઇલ
+    const json = JSON.stringify({ project: PROJECT_ID, at: new Date().toISOString(), monthly: monthly, collections: data });
+    const name = "backup_" + today + ".json";
+    dayF.getFilesByName(name).hasNext() && trashByName_(dayF, name);
+    const file = dayF.createFile(Utilities.newBlob(json, "application/json", name));
+    if (monthly && today.slice(8) === "01") { trashByName_(monF, name); file.makeCopy(name, monF); }
+    // 3) જૂના રોજના બેકઅપ કાઢો
+    const limit = ymd_(new Date(Date.now() - KEEP_DAYS * 864e5));
+    const it = dayF.getFiles();
+    while (it.hasNext()) { const f = it.next(), m = f.getName().match(/backup_(\d{4}-\d{2}-\d{2})/); if (m && m[1] < limit) f.setTrashed(true); }
+    // 4) વાંચવામાં સહેલી Sheet
+    const sheetUrl = writeSheet_(root, data);
+    // 5) એપમાં સ્થિતિ બતાવવા
+    status_({ ok: true, at: new Date(), size: json.length, counts: counts, reads: reads, secs: Math.round((Date.now() - t0) / 1000),
+      folderUrl: root.getUrl(), sheetUrl: sheetUrl, err: "" }, today);
+    Logger.log("✓ બેકઅપ થયો: " + name + " • " + Math.round(json.length / 1024) + " KB • " + JSON.stringify(counts));
+  } catch (e) {
+    const msg = String(e && e.message || e);
+    try { status_({ ok: false, at: new Date(), err: msg.slice(0, 300), reads: reads }, today); } catch (e2) {}
+    MailApp.sendEmail(Session.getEffectiveUser().getEmail(), "⚠️ ગાંડિવ એપ: આજનો બેકઅપ નિષ્ફળ",
+      "આજનો (" + today + ") બેકઅપ થઈ શક્યો નથી.\n\nકારણ:\n" + msg + "\n\nઆ ઈમેલનો ફોટો Claude ને મોકલો.");
+    throw e;
+  }
+}
+
+// ---------------- Firestore (REST) ----------------
+const DB = "projects/" + PROJECT_ID + "/databases/(default)/documents";
+const API = "https://firestore.googleapis.com/v1/";
+function api_(method, path, body) {
+  const opt = { method: method, muteHttpExceptions: true, contentType: "application/json",
+    headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken(), "X-Goog-User-Project": PROJECT_ID } };
+  if (body) opt.payload = JSON.stringify(body);
+  for (let i = 0; i < 4; i++) {
+    const r = UrlFetchApp.fetch(API + path, opt), c = r.getResponseCode();
+    if (c < 300) return JSON.parse(r.getContentText() || "{}");
+    if (c === 429 || c >= 500) { Utilities.sleep(1500 * (i + 1)); continue; }
+    throw new Error("Firestore " + c + ": " + r.getContentText().slice(0, 400));
+  }
+  throw new Error("Firestore જવાબ આપતું નથી");
+}
+function listCollections_() {
+  let ids = [], tok = null;
+  do { const r = api_("post", DB + ":listCollectionIds", { pageSize: 100, pageToken: tok || undefined }); ids = ids.concat(r.collectionIds || []); tok = r.nextPageToken; } while (tok);
+  return ids.sort();
+}
+function listDocs_(col) {
+  let out = [], tok = null;
+  do {
+    const r = api_("get", DB + "/" + encodeURIComponent(col) + "?pageSize=300" + (tok ? "&pageToken=" + encodeURIComponent(tok) : ""));
+    (r.documents || []).forEach(d => out.push({ id: d.name.split("/").pop(), fields: d.fields || {}, updateTime: d.updateTime }));
+    tok = r.nextPageToken;
+  } while (tok);
+  return out;
+}
+// Firestore કિંમત → સાદી કિંમત
+function val_(v) {
+  if (!v) return null;
+  if ("stringValue" in v) return v.stringValue;
+  if ("integerValue" in v) return Number(v.integerValue);
+  if ("doubleValue" in v) return v.doubleValue;
+  if ("booleanValue" in v) return v.booleanValue;
+  if ("timestampValue" in v) return v.timestampValue;
+  if ("mapValue" in v) return obj_(v.mapValue.fields || {});
+  if ("arrayValue" in v) return (v.arrayValue.values || []).map(val_);
+  return null;
+}
+function obj_(f) { const o = {}; for (const k in f) o[k] = val_(f[k]); return o; }
+// સાદી કિંમત → Firestore કિંમત
+function fs_(v) {
+  if (v === null || v === undefined) return { nullValue: null };
+  if (v instanceof Date) return { timestampValue: v.toISOString() };
+  if (typeof v === "boolean") return { booleanValue: v };
+  if (typeof v === "number") return Number.isInteger(v) ? { integerValue: String(v) } : { doubleValue: v };
+  if (typeof v === "string") return { stringValue: v };
+  if (Array.isArray(v)) return { arrayValue: { values: v.map(fs_) } };
+  const f = {}; for (const k in v) f[k] = fs_(v[k]); return { mapValue: { fields: f } };
+}
+// એપમાં દેખાય તે માટે meta/backup
+function status_(s, today) {
+  let days = {};
+  try { const old = api_("get", DB + "/meta/backup"); days = val_({ mapValue: { fields: (old.fields || {}) } }).days || {}; } catch (e) {}
+  days[today] = !!s.ok;
+  const keep = Object.keys(days).sort().slice(-10), d2 = {}; keep.forEach(k => d2[k] = days[k]);
+  s.days = d2;
+  if (!s.ok) delete s.counts;
+  const fields = fs_(s).mapValue.fields;
+  const mask = Object.keys(fields).map(k => "updateMask.fieldPaths=" + encodeURIComponent(k)).join("&");
+  api_("patch", DB + "/meta/backup?" + mask, { fields: fields });
+}
+
+// ---------------- Drive / Sheet ----------------
+function folder_(parent, name) { const it = parent.getFoldersByName(name); return it.hasNext() ? it.next() : parent.createFolder(name); }
+function trashByName_(f, name) { const it = f.getFilesByName(name); while (it.hasNext()) it.next().setTrashed(true); }
+function ymd_(d) { return Utilities.formatDate(d, "Asia/Kolkata", "yyyy-MM-dd"); }
+
+function writeSheet_(root, data) {
+  const P = PropertiesService.getScriptProperties();
+  let ss = null;
+  try { ss = P.getProperty("sheetId") && SpreadsheetApp.openById(P.getProperty("sheetId")); } catch (e) { ss = null; }
+  if (!ss) { ss = SpreadsheetApp.create("ગાંડિવ ડેટા (રોજ નવી)"); DriveApp.getFileById(ss.getId()).moveTo(root); P.setProperty("sheetId", ss.getId()); }
+  const br = {}; (data.branches || []).forEach(d => br[d.id] = val_({ mapValue: { fields: d.fields } }).name || d.id);
+  const S = (data.students || []).map(d => Object.assign({ _id: d.id }, obj_(d.fields)));
+  const num = x => Number(x) || 0;
+  const fmtD = s => s ? String(s).slice(0, 10).split("-").reverse().join("/") : "";
+  const stu = S.sort((a, b) => String(a._id).localeCompare(String(b._id), "en", { numeric: true })).map(s => {
+    const f = s.fee || {};
+    return [s._id, s.name || "", s.std || "", s.batchName || "", br[s.branchId] || s.branchId || "", s.mobParent || "", s.mobStudent || "",
+      s.village || "", fmtD(s.dob), s.formNo || "", num(f.pay), num(f.paid), Math.max(0, num(f.pay) - num(f.paid)), f.plan || "", s.status || ""];
+  });
+  put_(ss, "વિદ્યાર્થી", ["ID", "નામ", "ધોરણ", "બેચ", "શાખા", "વાલી મોબાઇલ", "વિદ્યાર્થી મોબાઇલ", "ગામ", "જન્મ તારીખ", "ફોર્મ નં.", "કુલ ફી", "ભરેલી", "બાકી", "હપ્તો", "સ્થિતિ"], stu);
+  put_(ss, "બાકી ફી", ["ID", "નામ", "ધોરણ", "બેચ", "શાખા", "વાલી મોબાઇલ", "કુલ ફી", "ભરેલી", "બાકી"],
+    stu.filter(r => r[12] > 0 && r[14] !== "cancelled").sort((a, b) => b[12] - a[12]).map(r => [r[0], r[1], r[2], r[3], r[4], r[5], r[10], r[11], r[12]]));
+  const R = (data.receipts || []).map(d => obj_(d.fields)).sort((a, b) => String(b.date).localeCompare(String(a.date)) || num(b.no) - num(a.no));
+  put_(ss, "પહોંચ", ["તારીખ", "પહોંચ નં.", "શાખા", "ID", "નામ", "ધોરણ", "રકમ", "રીત", "ભરેલી પછી બાકી", "લેનાર"],
+    R.map(r => [fmtD(r.date), num(r.no), br[r.branchId] || r.branchId || "", r.studentId || "", r.name || "", r.std || "", num(r.amount), r.mode || "", num(r.balance), r.byName || r.by || ""]));
+  const info = ss.getSheetByName("માહિતી") || ss.insertSheet("માહિતી", 0);
+  info.clear(); info.getRange(1, 1, 3, 2).setValues([["છેલ્લો સુધારો", Utilities.formatDate(new Date(), "Asia/Kolkata", "dd/MM/yyyy HH:mm")],
+    ["નોંધ", "આ Sheet રોજ રાત્રે આપમેળે નવી બને છે. અહીં ફેરફાર ન કરો, એપમાં કરો."], ["વિદ્યાર્થી", stu.length]]);
+  const s1 = ss.getSheetByName("Sheet1"); if (s1 && ss.getSheets().length > 1) ss.deleteSheet(s1);
+  return ss.getUrl();
+}
+function put_(ss, name, head, rows) {
+  const sh = ss.getSheetByName(name) || ss.insertSheet(name);
+  sh.clear();
+  const all = [head].concat(rows);
+  sh.getRange(1, 1, all.length, head.length).setValues(all);
+  sh.getRange(1, 1, 1, head.length).setFontWeight("bold").setBackground("#E0E7FF");
+  sh.setFrozenRows(1);
+}
+
+// =============================================================
+//  પાછું લાવવું (Restore) — ફક્ત Claude કહે ત્યારે જ ચલાવવું
+//  ઉદા.: restoreCollection("backup_2026-11-24.json", "students")
+// =============================================================
+function restoreCollection(fileName, col, onlyId) {
+  const root = folder_(DriveApp.getRootFolder(), ROOT_NAME);
+  let f = null;
+  [folder_(root, "રોજના"), folder_(root, "માસિક")].some(fd => { const it = fd.getFilesByName(fileName); if (it.hasNext()) { f = it.next(); return true; } return false; });
+  if (!f) throw new Error("ફાઇલ મળી નહીં: " + fileName);
+  const docs = (JSON.parse(f.getBlob().getDataAsString()).collections[col] || []).filter(d => !onlyId || d.id === onlyId);
+  for (let i = 0; i < docs.length; i += 400) {
+    api_("post", DB + ":commit", { writes: docs.slice(i, i + 400).map(d => ({ update: { name: DB + "/" + col + "/" + d.id, fields: d.fields } })) });
+  }
+  Logger.log("✓ " + col + ": " + docs.length + " પાછા લાવ્યા");
+}
+

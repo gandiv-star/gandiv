@@ -1,0 +1,363 @@
+rules_version = '2';
+// =============================================================
+//  ગાંડિવ એકેડેમી V2 — સુરક્ષાના નિયમો (ફેઝ 1A + 1B ભાગ 1–5)
+//  authmap/{uid} = કોણ છે (રોલ, શાખા, ચાલુ/બંધ). users/{loginId} = માહિતી.
+// =============================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signed() { return request.auth != null; }
+    function amPath() { return /databases/$(database)/documents/authmap/$(request.auth.uid); }
+    function ok() { return signed() && exists(amPath()) && get(amPath()).data.active == true; }
+    function me() { return get(amPath()).data; }
+    function role() { return me().role; }
+    function isMaster() { return ok() && role() == 'master'; }
+    function isBA() { return ok() && role() == 'branchAdmin'; }
+    function inMy(b) { return b in me().branchIds; }
+    function adminOf(b) { return isMaster() || (isBA() && inMy(b)); }
+    // ડેટા એન્ટ્રી: ફક્ત પોતાની શાખામાં પ્રવેશ ચડાવે (લોગિન નહીં)
+    function isDE() { return ok() && role() == 'dataEntry'; }
+    function canAdmit(b) { return adminOf(b) || (isDE() && inMy(b)); }
+    // ફી લઈ શકે: ઉપરના બધા + Accountant, Receptionist
+    function staffOf(b) { return canAdmit(b) || (ok() && role() in ['accountant', 'receptionist'] && inMy(b)); }
+    // હાજરી લઈ શકે: ઉપરના બધા + શિક્ષક
+    function attOf(b) { return staffOf(b) || (ok() && role() == 'teacher' && inMy(b)); }
+    // સંચાલક આ રોલ બનાવી/બદલી શકે (Master બધા, master સિવાય)
+    function baRoles() { return ['teacher', 'receptionist', 'accountant', 'dataEntry', 'student', 'parent']; }
+    function masterEmail() {
+      return signed() && request.auth.token.email in ['gandivacademy@gmail.com'];
+    }
+    function onlyKeys(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+
+    // ---------- ID → અંદરનો ઈમેઇલ (લોગિન પહેલાં વંચાય; યાદી નહીં) ----------
+    // વાલીનો મોબાઇલ નંબર → વાલી ID: loginIndex/{10 આંકડા} = { to: "P101" }
+    function uDoc(id) { return get(/databases/$(database)/documents/users/$(id)).data; }
+    function mobAlias(id) {
+      return id.matches('[0-9]{10}') && request.resource.data.keys().hasOnly(['to'])
+        && uDoc(request.resource.data.to).role == 'parent' && uDoc(request.resource.data.to).mobile == id
+        && (isMaster() || (isBA() && uDoc(request.resource.data.to).branchId in me().branchIds))
+        && (resource == null || resource.data.get('to', '') == request.resource.data.to
+            || !exists(/databases/$(database)/documents/users/$(resource.data.get('to', 'x')))
+            || uDoc(resource.data.get('to', 'x')).mobile != id);
+    }
+    match /loginIndex/{id} {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if mobAlias(id)
+        || (!id.matches('[0-9]{10}') && (isMaster()
+        || (isBA() && getAfter(/databases/$(database)/documents/users/$(id)).data.branchId in me().branchIds
+                   && getAfter(/databases/$(database)/documents/users/$(id)).data.role in baRoles())));
+      allow delete: if isMaster();
+    }
+
+    // ---------- authmap ----------
+    match /authmap/{uid} {
+      allow get: if (signed() && request.auth.uid == uid) || isMaster()
+        || (isBA() && resource.data.branchIds.hasAny(me().branchIds));
+      allow list: if false;
+      // Master નું પહેલું લોગિન
+      allow create: if (masterEmail() && request.auth.uid == uid
+                        && request.resource.data.role == 'master' && request.resource.data.loginId == 'MASTER'
+                        && request.resource.data.active == true)
+        || (isMaster() && request.resource.data.role != 'master'
+            && getAfter(/databases/$(database)/documents/users/$(request.resource.data.loginId)).data.uid == uid)
+        || (isBA() && request.resource.data.role in baRoles()
+            && request.resource.data.branchIds.hasOnly(me().branchIds)
+            && getAfter(/databases/$(database)/documents/users/$(request.resource.data.loginId)).data.uid == uid);
+      allow update: if (isMaster() && resource.data.role != 'master' && onlyKeys(['active', 'replacedBy']))
+        || (isBA() && resource.data.role in baRoles() && resource.data.branchIds.hasAny(me().branchIds)
+            && onlyKeys(['active', 'replacedBy']));
+      allow delete: if false;
+    }
+
+    // ---------- users (લોગિન ID પ્રમાણે) ----------
+    match /users/{loginId} {
+      allow get: if (ok() && me().loginId == loginId) || isMaster()
+        || (isBA() && resource.data.branchId in me().branchIds);
+      allow list: if isMaster() || (isBA() && resource.data.branchId in me().branchIds);
+      allow create: if (isMaster() && (request.resource.data.role != 'master' || loginId == 'MASTER'))
+        || (isBA() && request.resource.data.role in baRoles() && request.resource.data.branchId in me().branchIds
+            && request.resource.data.loginId == loginId);
+      // પોતે: ફક્ત પાસવર્ડ બદલ્યાની નોંધ
+      allow update: if (ok() && me().loginId == loginId && onlyKeys(['mustChangePassword', 'pwChangedAt'])
+                        && request.resource.data.mustChangePassword == false)
+        || (isMaster() && request.resource.data.loginId == resource.data.loginId)
+        || (isBA() && resource.data.role in baRoles() && resource.data.branchId in me().branchIds
+            && request.resource.data.role == resource.data.role
+            && request.resource.data.branchId == resource.data.branchId
+            && request.resource.data.loginId == resource.data.loginId);
+      allow delete: if isMaster();
+    }
+
+    // ---------- શાખા, ગોઠવણ ----------
+    match /branches/{bid} {
+      allow read: if isMaster() || (ok() && inMy(bid));
+      allow write: if isMaster();
+    }
+    match /meta/{docId} {
+      allow read: if ok();
+      allow write: if isMaster();
+    }
+    // ID ક્રમ (T1, S1 ...)
+    match /counters/{docId} {
+      allow read, write: if isMaster() || isBA() || isDE();
+    }
+
+    // ---------- બેચ ----------
+    match /batches/{id} {
+      allow read: if isMaster() || (ok() && resource.data.branchId in me().branchIds);
+      allow create: if adminOf(request.resource.data.branchId)
+        && request.resource.data.branchId is string && request.resource.data.yearId is string;
+      allow update: if adminOf(resource.data.branchId) && request.resource.data.branchId == resource.data.branchId;
+      allow delete: if isMaster();
+    }
+
+    // ---------- ભાગ 3: વિદ્યાર્થી ----------
+    function mine(id) { return ok() && me().loginId == id; }
+    function myChild(d) { return ok() && role() == 'parent' && d.parentId == me().loginId; }
+    // ન હોય એવું document વાંચવું (જેમ કે ફોટો નથી) = ભૂલ નહીં, ફક્ત "નથી"
+    function none() { return ok() && resource == null; }
+    // વાલીનું બાળક (users માં childIds)
+    function kidOf(sid) { return ok() && role() == 'parent' && sid in get(/databases/$(database)/documents/users/$(me().loginId)).data.get('childIds', []); }
+    match /students/{id} {
+      allow get: if none() || attOf(resource.data.branchId) || mine(id) || myChild(resource.data) || kidOf(id);
+      allow list: if isMaster() || (isBA() && resource.data.branchId in me().branchIds);
+      allow create: if canAdmit(request.resource.data.branchId) && request.resource.data.loginId == id;
+      allow update: if (canAdmit(resource.data.branchId) && request.resource.data.branchId == resource.data.branchId)
+        || (staffOf(resource.data.branchId) && onlyKeys(['fee', 'updatedAt']));
+      allow delete: if isMaster();
+    }
+    // ફોટો અલગ (યાદી હળવી રહે)
+    match /photos/{id} {
+      allow get: if none() || attOf(resource.data.branchId) || mine(id) || myChild(resource.data) || kidOf(id);
+      allow create, update: if canAdmit(request.resource.data.branchId);
+      allow delete: if isMaster();
+    }
+    // આખી યાદી એક document માં: {શાખા}_{વર્ષ}
+    match /rosters/{rid} {
+      allow get: if none() || attOf(resource.data.branchId);
+      allow create, update: if staffOf(request.resource.data.branchId)
+        && (resource == null || request.resource.data.branchId == resource.data.branchId);
+      allow delete: if isMaster();
+    }
+    // શાખાની સૂચનો (જ્ઞાતિ, શાળા, ગામ), ધોરણ પ્રમાણે છેલ્લી ફી, ફોર્મ ક્રમાંક
+    match /branchMeta/{bid} {
+      allow read, write: if staffOf(bid);
+    }
+    // Google Form ની બાકી ફોર્મની યાદી (શાખા દીઠ એક document)
+    match /drafts/{bid} {
+      allow read, write: if canAdmit(bid);
+    }
+
+    // ---------- ભાગ 5: ફી ----------
+    // પહોંચ: શાખા દીઠ નંબર. ભૂંસી શકે: Master/સંચાલક, અથવા જેણે બનાવી તે
+    match /receipts/{rid} {
+      allow read: if none() || staffOf(resource.data.branchId) || mine(resource.data.studentId) || kidOf(resource.data.studentId);
+      allow create: if staffOf(request.resource.data.branchId) && request.resource.data.by == me().loginId
+        && request.resource.data.amount is number && request.resource.data.amount > 0;
+      allow update: if false;
+      allow delete: if adminOf(resource.data.branchId) || (staffOf(resource.data.branchId) && resource.data.by == me().loginId);
+    }
+    // રોજનો વકરો
+    match /feeDays/{id} {
+      allow read: if none() || staffOf(resource.data.branchId);
+      allow create, update: if staffOf(request.resource.data.branchId);
+    }
+    // હપ્તાની મુદત: શાખાના બધા વાંચે, Master/સંચાલક બદલે
+    match /feeSched/{id} {
+      allow read: if none() || (ok() && (isMaster() || inMy(resource.data.branchId)));
+      allow write: if adminOf(request.resource.data.branchId);
+    }
+
+    // ---------- ભાગ 6: હાજરી ----------
+    // બેચ દીઠ મહિનાનું એક document. શિક્ષક અને સ્ટાફ લખે/સુધારે; શાખાના વિદ્યાર્થી-વાલી વાંચે
+    match /attendance/{id} {
+      allow read: if none() || attOf(resource.data.branchId)
+        || (ok() && role() in ['student', 'parent'] && inMy(resource.data.branchId));
+      allow create, update: if attOf(request.resource.data.branchId)
+        && (resource == null || request.resource.data.branchId == resource.data.branchId);
+      allow delete: if isMaster();
+    }
+    // ---------- ફેઝ 1B ભાગ 1: ડાયરી, ગૃહકાર્ય, લેક્ચર ----------
+    match /diary/{id} {
+      allow read: if none() || attOf(resource.data.branchId)
+        || (ok() && role() in ['student', 'parent'] && inMy(resource.data.branchId));
+      allow create, update: if attOf(request.resource.data.branchId)
+        && (resource == null || request.resource.data.branchId == resource.data.branchId);
+      allow delete: if isMaster();
+    }
+    // સમયપત્રક (વર્ગખંડ × સમય): સંચાલક બનાવે, શાખાના બધા વાંચે
+    match /dayplan/{id} {
+      allow read: if none() || attOf(resource.data.branchId)
+        || (ok() && role() in ['student', 'parent'] && inMy(resource.data.branchId));
+      allow create, update: if adminOf(request.resource.data.branchId)
+        && (resource == null || request.resource.data.branchId == resource.data.branchId);
+      allow delete: if adminOf(resource.data.branchId);
+    }
+    // શિક્ષકની ખાનગી નોંધ: શિક્ષક લખે, ફક્ત સંચાલક વાંચે
+    match /diaryNotes/{id} {
+      allow read: if none() || adminOf(resource.data.branchId);
+      allow create, update: if attOf(request.resource.data.branchId)
+        && (resource == null || request.resource.data.branchId == resource.data.branchId);
+      allow delete: if isMaster();
+    }
+    match /diaryPics/{id} {
+      allow read: if none() || attOf(resource.data.branchId)
+        || (ok() && role() in ['student', 'parent'] && inMy(resource.data.branchId));
+      allow create, update: if attOf(request.resource.data.branchId)
+        && (resource == null || request.resource.data.branchId == resource.data.branchId);
+      allow delete: if attOf(resource.data.branchId);
+    }
+
+    // ---------- ફેઝ 1B ભાગ 2: ટેસ્ટ અને પરિણામ ----------
+    // ટેસ્ટ (બધાના ગુણ): ફક્ત સ્ટાફ/શિક્ષક. ભૂંસી શકે: સંચાલક અથવા જેણે બનાવી તે
+    match /tests/{id} {
+      allow read: if none() || attOf(resource.data.branchId);
+      allow create: if attOf(request.resource.data.branchId) && request.resource.data.by == me().loginId;
+      allow update: if attOf(resource.data.branchId) && request.resource.data.branchId == resource.data.branchId;
+      allow delete: if adminOf(resource.data.branchId) || (attOf(resource.data.branchId) && resource.data.by == me().loginId);
+    }
+    match /testIdx/{id} {
+      allow read: if none() || attOf(resource.data.branchId);
+      allow create, update: if attOf(request.resource.data.branchId)
+        && (resource == null || request.resource.data.branchId == resource.data.branchId);
+    }
+    // દરેક વિદ્યાર્થીનું પોતાનું પરિણામ: વિદ્યાર્થી/વાલી ફક્ત પોતાનું જ વાંચે
+    match /results/{id} {
+      allow get: if none() || attOf(resource.data.branchId) || mine(resource.data.studentId) || kidOf(resource.data.studentId);
+      allow list: if false;
+      allow create, update: if attOf(request.resource.data.branchId)
+        && (resource == null || request.resource.data.branchId == resource.data.branchId);
+    }
+    // પરિણામપત્રકની ટિપ્પણી
+    match /terms/{id} {
+      allow read: if none() || attOf(resource.data.branchId);
+      allow create, update: if attOf(request.resource.data.branchId)
+        && (resource == null || request.resource.data.branchId == resource.data.branchId);
+    }
+
+    // ---------- ફેઝ 1B ભાગ 3: નોટિસ અને ફોન નોટિફિકેશન ----------
+    // નોટિસ મોકલી શકે: સંચાલક/માસ્ટર, અને સ્ટાફ/શિક્ષક (માસ્ટરે બંધ ન કરી હોય તો)
+    function canNotice(b) { return adminOf(b) || (attOf(b) && !get(/databases/$(database)/documents/users/$(me().loginId)).data.get('noNotice', false)); }
+    match /noticeIdx/{id} {
+      allow read: if none() || (ok() && (isMaster() || inMy(resource.data.branchId)) && (!id.matches('.*_staff$') || attOf(resource.data.branchId)));
+      allow create, update: if canNotice(request.resource.data.branchId)
+        && (resource == null || request.resource.data.branchId == resource.data.branchId);
+    }
+    // અમુક વિદ્યાર્થીને જ મોકલેલી નોટિસ: ફક્ત એ વિદ્યાર્થી/વાલી વાંચે
+    match /inbox/{id} {
+      allow get: if none() || attOf(resource.data.branchId) || mine(resource.data.studentId) || kidOf(resource.data.studentId);
+      allow list: if false;
+      allow create, update: if canNotice(request.resource.data.branchId)
+        && (resource == null || request.resource.data.branchId == resource.data.branchId);
+    }
+    match /noticePics/{id} {
+      allow read: if none() || (ok() && (isMaster() || inMy(resource.data.branchId)));
+      allow create, update: if canNotice(request.resource.data.branchId);
+    }
+    // કોણે વાંચી: દરેક પોતાની જ નોંધ લખી શકે
+    match /noticeReads/{id} {
+      allow read: if none() || attOf(resource.data.branchId);
+      allow create: if ok() && inMy(request.resource.data.branchId) && request.resource.data.r.keys().hasOnly([me().loginId]);
+      allow update: if ok() && request.resource.data.branchId == resource.data.branchId
+        && request.resource.data.r.diff(resource.data.r).affectedKeys().hasOnly([me().loginId]);
+    }
+    // ફોન નોટિફિકેશનનાં સરનામાં: દરેક પોતાનું જ લખે, વાંચે ફક્ત Apps Script
+    match /pushReg/{bid} {
+      allow read: if false;
+      allow create: if ok() && inMy(bid) && request.resource.data.u.keys().hasOnly([me().loginId]);
+      allow update: if ok() && inMy(bid) && request.resource.data.u.diff(resource.data.u).affectedKeys().hasOnly([me().loginId]);
+    }
+
+    // ---------- ફેઝ 1B ભાગ 4: પૂછપરછ (CRM) અને રેફરલ ----------
+    function myU() { return get(/databases/$(database)/documents/users/$(me().loginId)).data; }
+    function crmOk(b) { return adminOf(b) || (ok() && inMy(b)
+      && ((role() in ['dataEntry', 'receptionist', 'accountant'] && !myU().get('noCrm', false)) || (role() == 'teacher' && myU().get('crm', false) == true))); }
+    match /crm/{id} {
+      allow read: if none() || crmOk(resource.data.branchId);
+      allow create, update: if crmOk(request.resource.data.branchId)
+        && (resource == null || request.resource.data.branchId == resource.data.branchId);
+    }
+    // ડેમો ક્લાસ: CRM વાળા ગોઠવે, શિક્ષક હાજરી પાનાં પર "આવ્યો/ન આવ્યો" કરે (મોબાઇલ નંબર નથી)
+    match /demos/{id} {
+      allow read: if none() || attOf(resource.data.branchId);
+      allow create: if crmOk(request.resource.data.branchId);
+      allow update: if request.resource.data.branchId == resource.data.branchId
+        && (crmOk(resource.data.branchId) || attOf(resource.data.branchId));
+    }
+    // રેફરલ સ્ટાર્સ: શાખાના બધા વાંચે (મોબાઇલ નંબર નથી), લખે CRM વાળા
+    match /refBoard/{id} {
+      allow read: if none() || (ok() && (isMaster() || inMy(resource.data.branchId)));
+      allow create, update: if crmOk(request.resource.data.branchId)
+        && (resource == null || request.resource.data.branchId == resource.data.branchId);
+    }
+
+    // ---------- ફેઝ 1B ભાગ 5: મદદ, આજની સૂચના ----------
+    function famOf(sid) { return mine(sid) || kidOf(sid); }
+    // એક જ ચાવી (last) બદલાય: વાલી/વિદ્યાર્થી બીજાની વાત બદલી ન શકે
+    function oneKey() { return request.resource.data.list.diff(resource == null ? {} : resource.data.list).affectedKeys().hasOnly([request.resource.data.last]); }
+    function myKey(k) { return k.split('_')[0] == me().loginId || (role() == 'parent' && kidOf(k.split('_')[0])); }
+    // વિદ્યાર્થી દીઠ વાતચીત: પોતે/વાલી અને સંચાલક વાંચે; શિક્ષક ફક્ત જવાબ ઉમેરે
+    match /help/{id} {
+      allow get: if none() || adminOf(resource.data.branchId) || famOf(resource.data.studentId);
+      allow list: if false;
+      allow create: if (adminOf(request.resource.data.branchId) || famOf(request.resource.data.studentId)) && (isMaster() || inMy(request.resource.data.branchId));
+      allow update: if request.resource.data.studentId == resource.data.studentId && request.resource.data.branchId == resource.data.branchId
+        && (adminOf(resource.data.branchId) || famOf(resource.data.studentId) || attOf(resource.data.branchId));
+    }
+    // સંચાલકની યાદી: વાંચે ફક્ત સંચાલક; વાલી પોતાની એક જ વાત ઉમેરે
+    match /helpIdx/{id} {
+      allow read: if none() || adminOf(resource.data.branchId);
+      allow create, update: if (resource == null || request.resource.data.branchId == resource.data.branchId)
+        && (adminOf(request.resource.data.branchId) || attOf(request.resource.data.branchId)
+            || (ok() && inMy(request.resource.data.branchId) && oneKey() && myKey(request.resource.data.last)));
+    }
+    // નામ વગરનું સૂચન: કોઈ નામ સચવાતું નથી; વાંચે ફક્ત સંચાલક
+    match /helpAnon/{id} {
+      allow read: if none() || adminOf(resource.data.branchId);
+      allow create, update: if (resource == null || request.resource.data.branchId == resource.data.branchId)
+        && (adminOf(request.resource.data.branchId) || (ok() && inMy(request.resource.data.branchId) && oneKey() && request.resource.data.last.matches('a.*')));
+    }
+    // શિક્ષકને મોકલેલા પ્રશ્નો: સંચાલક લખે, એ શિક્ષક જ વાંચે/જવાબ નોંધે
+    match /helpFw/{id} {
+      allow read: if none() || adminOf(resource.data.branchId) || mine(resource.data.teacher);
+      allow create: if adminOf(request.resource.data.branchId);
+      allow update: if request.resource.data.branchId == resource.data.branchId && request.resource.data.teacher == resource.data.teacher
+        && (adminOf(resource.data.branchId) || mine(resource.data.teacher));
+    }
+    match /helpFaq/{bid} {
+      allow read: if none() || (ok() && (isMaster() || inMy(bid)));
+      allow write: if adminOf(bid);
+    }
+    // આજની સૂચના (મોડો આવશે / વહેલો જશે / નહીં આવે): વાલી પોતાના બાળકની જ; શિક્ષક-સ્ટાફ વાંચે
+    match /dayNotes/{id} {
+      allow read: if none() || attOf(resource.data.branchId);
+      allow create, update: if (resource == null || request.resource.data.branchId == resource.data.branchId)
+        && (adminOf(request.resource.data.branchId)
+            || (ok() && inMy(request.resource.data.branchId) && oneKey() && (request.resource.data.last == me().loginId || kidOf(request.resource.data.last))));
+    }
+
+    // વાલીએ પોતે ભરેલી માહિતી (ફોટો, વ્યવસાય, જન્મ તારીખ, બીજો નંબર): વાલી પોતે લખે, સ્ટાફ વાંચે
+    match /famInfo/{id} {
+      allow get: if none() || mine(id) || staffOf(resource.data.branchId);
+      allow create, update: if mine(id) && role() == 'parent'
+        && request.resource.data.branchId in me().branchIds
+        && request.resource.data.keys().hasOnly(['branchId', 'nm', 'ph', 'job', 'dob', 'mob2', 'at'])
+        && request.resource.data.ph is string && request.resource.data.ph.size() < 60000
+        && request.resource.data.nm is string && request.resource.data.nm.size() < 60;
+      allow delete: if isMaster() || mine(id);
+    }
+
+    // ---------- Audit Log: ફક્ત ઉમેરાય, કોઈ બદલી ન શકે ----------
+    match /auditLogs/{id} {
+      allow create: if ok() && request.resource.data.by == me().loginId;
+      allow read: if isMaster();
+      allow update, delete: if false;
+    }
+
+    // બાકીનું બધું બંધ
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
